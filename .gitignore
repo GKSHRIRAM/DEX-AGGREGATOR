@@ -1,0 +1,17 @@
+# Node
+node_modules/
+dist/
+build/
+.npm/
+
+# Python
+venv/
+__pycache__/
+*.pyc
+.env
+
+# MacOS
+.DS_Store
+
+# Git/Cache
+.vite/
