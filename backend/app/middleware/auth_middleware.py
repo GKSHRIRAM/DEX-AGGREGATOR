@@ -1,13 +1,10 @@
-from functools import wraps
-from typing import Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_async_session
 from app.services.auth_service import decode_token
-from app.models.user import User, UserRole
-from app.repositories.user_repo import UserRepository
+from app.models import User
 
 bearer_scheme = HTTPBearer()
 
@@ -28,8 +25,8 @@ async def get_current_user(
         )
 
     user_id = int(payload.get("sub", 0))
-    repo = UserRepository(session)
-    user = await repo.get_by_id(user_id)
+    from app.repositories.user_repo import user_repo
+    user = await user_repo.get_by_id(session, user_id)
 
     if not user:
         raise HTTPException(
@@ -37,16 +34,10 @@ async def get_current_user(
             detail="User not found",
         )
 
-    return user
-
-
-async def get_current_admin(
-    current_user: User = Depends(get_current_user),
-) -> User:
-    """Requires admin role — raises 403 for non-admins."""
-    if current_user.role != UserRole.admin:
+    if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin access required",
+            detail="Account is deactivated",
         )
-    return current_user
+
+    return user

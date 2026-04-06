@@ -8,7 +8,7 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
 
   const fetchUser = async () => {
-    const token = localStorage.getItem('swaplens_token');
+    const token = localStorage.getItem('cex_token');
     if (!token) {
       setLoading(false);
       return;
@@ -19,7 +19,7 @@ export const AuthProvider = ({ children }) => {
       setUser(response.data);
     } catch (error) {
       console.error('Failed to fetch user profile:', error);
-      localStorage.removeItem('swaplens_token');
+      localStorage.removeItem('cex_token');
       setUser(null);
     } finally {
       setLoading(false);
@@ -29,7 +29,6 @@ export const AuthProvider = ({ children }) => {
   useEffect(() => {
     fetchUser();
 
-    // Listen to unauthorized events from Axios interceptor
     const handleUnauthorized = () => setUser(null);
     window.addEventListener('auth_unauthorized', handleUnauthorized);
     
@@ -40,28 +39,28 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (email, password) => {
     const response = await api.post('/auth/login', { email, password });
-    localStorage.setItem('swaplens_token', response.data.access_token);
+    localStorage.setItem('cex_token', response.data.access_token);
     setUser({
-      id: response.data.user_id,
+      user_id: response.data.user_id,
+      username: response.data.username,
       email: response.data.email,
-      role: response.data.role
     });
     return response.data;
   };
 
-  const register = async (email, password) => {
-    const response = await api.post('/auth/register', { email, password });
-    localStorage.setItem('swaplens_token', response.data.access_token);
+  const register = async (username, email, password) => {
+    const response = await api.post('/auth/register', { username, email, password });
+    localStorage.setItem('cex_token', response.data.access_token);
     setUser({
-      id: response.data.user_id,
+      user_id: response.data.user_id,
+      username: response.data.username,
       email: response.data.email,
-      role: response.data.role
     });
     return response.data;
   };
 
   const logout = () => {
-    localStorage.removeItem('swaplens_token');
+    localStorage.removeItem('cex_token');
     setUser(null);
   };
 

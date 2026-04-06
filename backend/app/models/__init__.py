@@ -1,12 +1,19 @@
-from app.models.exchange import Exchange
-from app.models.token_pair import TokenPair
-from app.models.rate_snapshot import RateSnapshot
-from app.models.user import User
-from app.models.session import UserSession
-from app.models.search_history import SearchHistory
-from app.models.watchlist import Watchlist
+from .schema import (
+    User,
+    UserSession,
+    API_Provider,
+    Market_Pair,
+    Exchange_Rate,
+    Transaction,
+    Transaction_Path,
+    Best_Rate,
+    API_Request_Log,
+    API_Error_Log,
+    Watchlist
+)
 
-__all__ = [
-    "Exchange", "TokenPair", "RateSnapshot",
-    "User", "UserSession", "SearchHistory", "Watchlist"
-]
+Exchange = API_Provider
+TokenPair = Market_Pair
+RateSnapshot = Exchange_Rate
+Session = UserSession
+SearchHistory = Transaction

@@ -1,6 +1,6 @@
-# SwapLens Setup Instructions
+# Currency Exchange Platform — Setup Instructions
 
-This guide will walk you through launching the entire stack locally for development or production use.
+This guide walks you through launching the entire stack locally.
 
 ## Prerequisites
 - Node.js (v18+)
@@ -8,51 +8,59 @@ This guide will walk you through launching the entire stack locally for developm
 - MySQL Server 8.0+
 
 ## 1. Database Initialization
-You must have a MySQL server running to ingest data globally.
-1. Open up your MySQL client or CLI tool.
-2. Initialize the database schema and populate the dummy exchange configuration by running the provided SQL script:
+1. Start your MySQL server.
+2. Run the schema initialization script:
 ```bash
-# In your terminal
 mysql -u root -p < backend/init_db.sql
 ```
+This creates the `currency_exchange` database with all 10 tables and seed data.
 
 ## 2. Backend Setup
-The backend runs entirely off FastAPI.
-1. Navigate into the `backend` directory.
-2. Create and connect to an isolated Python execution environment.
+1. Navigate to the `backend` directory.
+2. Create a Python virtual environment:
 ```bash
 cd backend
 python -m venv venv
-# On Windows PowerShell:
+# Windows PowerShell:
 .\venv\Scripts\Activate
-# On Mac/Linux:
+# Mac/Linux:
 source venv/bin/activate
 ```
 3. Install dependencies:
 ```bash
 pip install -r requirements.txt
-pip install greenlet
 ```
 4. Configure `.env`:
-Create `.env` inside `/backend` according to `.env` parameters if they are not already populated. Standard variables map `DB_PASSWORD` to your local SQL root credentials.
-5. Start Uvicorn background server:
+   - Copy `.env.example` to `.env` if not already present
+   - Set `DB_PASSWORD` to your MySQL root password
+   - Optionally set API keys for currency exchange providers
+5. Start the backend:
 ```bash
 uvicorn main:app --reload
 ```
+API docs available at `http://localhost:8000/docs`.
 
 ## 3. Frontend Setup
-The frontend uses Vite mapped securely to the backend engine.
-1. Open a new terminal tab and navigate to `frontend`.
+1. Open a new terminal and navigate to `frontend`:
 ```bash
 cd frontend
-```
-2. Build local modules:
-```bash
 npm install
-```
-3. Launch proxy server:
-```bash
 npm run dev
 ```
+2. Open `http://localhost:5173` in your browser.
 
-Navigate to `http://localhost:5173`. If you encounter unauthorized API requests remotely over tunneling, adjust your global proxy configurations inside `vite.config.js` properly!
+## API Endpoints
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/auth/register` | Create account |
+| POST | `/api/auth/login` | Login |
+| GET | `/api/auth/me` | Current user |
+| POST | `/api/convert/` | Convert currency |
+| GET | `/api/rates/{pair_code}` | Rates for pair |
+| GET | `/api/rates/all/latest` | All latest rates |
+| GET | `/api/rates/history/{pair_code}` | Rate history |
+| GET | `/api/transactions/` | User transaction history |
+| GET | `/api/providers/` | List API providers |
+| GET | `/api/providers/pairs` | List market pairs |
+| GET | `/api/admin/stats` | Platform statistics |
+| GET | `/api/health` | Health check |

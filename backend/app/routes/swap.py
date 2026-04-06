@@ -1,108 +1,85 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from pydantic import BaseModel
+from typing import List, Any
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import List, Optional
-import structlog
-
 from app.database import get_async_session
+from app.engine.route_calculator import route_calculator
+from app.models import SearchHistory, Transaction, Transaction_Path, Best_Rate, TokenPair, User
 from app.middleware.auth_middleware import get_current_user
-from app.models.user import User
-from app.repositories.rate_repo import RateRepository
-from app.repositories.token_pair_repo import TokenPairRepository
-from app.repositories.exchange_repo import ExchangeRepository
-from app.repositories.search_history_repo import SearchHistoryRepository
-from app.models.search_history import SearchHistory
-from app.engine.graph_builder import build_graph
-from app.engine.route_calculator import calculate_routes, RouteResult
+import json
+from sqlalchemy.future import select
 
-router = APIRouter(prefix="/swap", tags=["Swap"])
-logger = structlog.get_logger(__name__)
+router = APIRouter()
 
-
-class SwapQueryRequest(BaseModel):
-    base_token: str
-    quote_token: str
+class SwapQuoteRequest(BaseModel):
+    from_token: str
+    to_token: str
     amount: float
-    max_hops: int = 3
 
-
-class SwapQueryResponse(BaseModel):
-    base_token: str
-    quote_token: str
-    amount: float
-    routes: List[dict]
-    best_route: Optional[dict]
-    total_sources: int
-    queried_at: str
-
-
-@router.post("/query", response_model=SwapQueryResponse)
-async def query_swap(
-    req: SwapQueryRequest,
-    session: AsyncSession = Depends(get_async_session),
-    current_user: User = Depends(get_current_user),
+@router.post("/quote")
+async def get_swap_quote(
+    request: SwapQuoteRequest,
+    db: AsyncSession = Depends(get_async_session),
+    active_user: User = Depends(get_current_user)
 ):
-    """
-    Find optimal swap routes for the given token pair and amount.
-    Runs Dijkstra + Bellman-Ford + per-exchange direct routes.
-    Saves the result to search history.
-    """
-    from datetime import datetime, timezone
-
-    base = req.base_token.upper()
-    quote = req.quote_token.upper()
-
-    pair_repo = TokenPairRepository(session)
-    rate_repo = RateRepository(session)
-    exchange_repo = ExchangeRepository(session)
-    history_repo = SearchHistoryRepository(session)
-
-    pair = await pair_repo.get_by_symbols(base, quote)
-    if not pair:
-        raise HTTPException(status_code=404, detail=f"No rate data found for {base}/{quote}")
-
-    snapshots = await rate_repo.get_latest_for_pair(pair.id)
-    if not snapshots:
-        raise HTTPException(status_code=404, detail="No fresh rate data available")
-
-    # Load related data for graph building
-    exchanges = await exchange_repo.get_all(limit=20)
-    exchange_name_map = {e.id: e.name for e in exchanges}
-
-    # Ensure token_pair relationship is populated
-    for snap in snapshots:
-        snap.token_pair = pair
-
-    graph = build_graph(snapshots, exchange_name_map)
-    routes = calculate_routes(graph, base, quote, req.amount, req.max_hops)
-
-    if not routes:
-        raise HTTPException(status_code=404, detail="No viable routes found")
-
-    routes_dict = [r.to_dict() for r in routes]
-    best = routes_dict[0] if routes_dict else None
-
-    # Save to search history
-    hist = SearchHistory(
-        user_id=current_user.id,
-        pair_id=pair.id,
-        amount=req.amount,
-        best_route_json=best,
-        queried_at=datetime.now(timezone.utc),
-    )
-    await history_repo.create(hist)
-    await history_repo.trim_user_history(current_user.id, keep=50)
-
-    queried_at = datetime.now(timezone.utc).isoformat()
-    logger.info("swap_query", user_id=current_user.id, pair=f"{base}/{quote}",
-                amount=req.amount, routes_found=len(routes))
-
-    return SwapQueryResponse(
-        base_token=base,
-        quote_token=quote,
-        amount=req.amount,
-        routes=routes_dict,
-        best_route=best,
-        total_sources=len(set(s.exchange_id for s in snapshots)),
-        queried_at=queried_at,
-    )
+    try:
+        if request.amount <= 0:
+            raise HTTPException(status_code=400, detail="Amount must be positive")
+            
+        result = await route_calculator.get_best_routes(
+            db, request.from_token, request.to_token, request.amount
+        )
+        
+        if "error" in result:
+            raise HTTPException(status_code=404, detail=result["error"])
+            
+        # Normally save to search history here:
+        pair_res = await db.execute(
+            select(TokenPair).where(
+                (TokenPair.base_token == request.from_token) & 
+                (TokenPair.quote_token == request.to_token)
+            )
+        )
+        pair = pair_res.scalar_one_or_none()
+        pair_id = pair.id if pair else 1
+        
+        best_route = result["routes"][0]
+        
+        # 1. Transaction Table
+        txn = Transaction(
+            user_id=active_user.id, # Actual JWT injected user!
+            pair_id=pair_id,
+            amount=request.amount,
+            result_amount=best_route["output_amount"],
+            conversion_type="Multi-Hop" if len(best_route["hops"]) > 1 else "Direct",
+            best_route_json=json.dumps(result),
+            status="computed"
+        )
+        db.add(txn)
+        await db.flush() # Get transaction ID
+        
+        # 2. Transaction_Path Table (Insert each generated routing hop)
+        paths = []
+        for i, hop in enumerate(best_route["hops"]):
+            paths.append(Transaction_Path(
+                transaction_id=txn.id,
+                pair_id=pair_id, # Simplified reference mapping
+                step_order=i+1,
+                step_rate=hop["effective_rate"]
+            ))
+        db.add_all(paths)
+        
+        # 3. Best_Rate Table
+        db.add(Best_Rate(
+            transaction_id=txn.id,
+            final_rate=best_route["output_amount"] / request.amount,
+            conversion_type=txn.conversion_type
+        ))
+        
+        await db.commit()
+            
+        return result
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))

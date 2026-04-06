@@ -8,20 +8,14 @@ from config import settings
 sync_engine = create_engine(
     settings.DATABASE_URL,
     echo=settings.APP_ENV == "development",
-    pool_size=10,
-    max_overflow=20,
-    pool_recycle=3600,
-    pool_pre_ping=True,
+    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {}
 )
 
 # Async engine (for FastAPI request handling)
 async_engine = create_async_engine(
     settings.ASYNC_DATABASE_URL,
     echo=settings.APP_ENV == "development",
-    pool_size=10,
-    max_overflow=20,
-    pool_recycle=3600,
-    pool_pre_ping=True,
+    connect_args={"check_same_thread": False} if "sqlite" in settings.ASYNC_DATABASE_URL else {}
 )
 
 # Session factories

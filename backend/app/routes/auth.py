@@ -1,85 +1,100 @@
-from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
-
+from sqlalchemy.future import select
 from app.database import get_async_session
-from app.repositories.user_repo import UserRepository
-from app.models.user import User, UserRole
-from app.services.auth_service import hash_password, verify_password, create_access_token
-import structlog
+from app.models import User, Session as UserSession
+from app.services.auth_service import get_password_hash, verify_password, create_access_token
+from app.middleware.auth_middleware import get_current_user
+from pydantic import BaseModel
+from typing import Any
 
-router = APIRouter(prefix="/auth", tags=["Auth"])
-logger = structlog.get_logger(__name__)
-
+router = APIRouter()
 
 class RegisterRequest(BaseModel):
-    email: EmailStr
+    username: str
+    email: str
     password: str
-    role: UserRole = UserRole.user
-
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: str
     password: str
 
-
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-    user_id: int
-    email: str
-    role: str
-
-
-@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-async def register(req: RegisterRequest, session: AsyncSession = Depends(get_async_session)):
-    """Create a new user account and return a JWT token."""
-    repo = UserRepository(session)
-
-    if await repo.email_exists(req.email):
+@router.post("/register")
+async def register_user(request: RegisterRequest, db: AsyncSession = Depends(get_async_session)) -> Any:
+    # Check if user exists
+    existing = await db.execute(select(User).where(User.email == request.email))
+    if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
-
-    if len(req.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-
-    user = User(
-        email=req.email.lower(),
-        password_hash=hash_password(req.password),
-        role=req.role,
+        
+    hashed_password = get_password_hash(request.password)
+    
+    new_user = User(
+        username=request.username,
+        email=request.email,
+        password_hash=hashed_password,
+        role="user"
     )
-    user = await repo.create(user)
-    token = create_access_token(user.id, user.email, user.role.value)
-
-    logger.info("user_registered", user_id=user.id, email=user.email)
-    return TokenResponse(
-        access_token=token, user_id=user.id,
-        email=user.email, role=user.role.value
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
+    
+    # Generate token
+    token = create_access_token(data={"sub": str(new_user.id)})
+    
+    # Log session as requested by ER Diagram
+    session_log = UserSession(
+        user_id=new_user.id,
+        token=token,
+        ip_address="127.0.0.1" # Mock client IP
     )
+    db.add(session_log)
+    await db.commit()
+    
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user_id": new_user.id,
+        "username": new_user.username,
+        "email": new_user.email
+    }
 
-
-@router.post("/login", response_model=TokenResponse)
-async def login(req: LoginRequest, session: AsyncSession = Depends(get_async_session)):
-    """Authenticate and return a JWT token."""
-    repo = UserRepository(session)
-    user = await repo.get_by_email(req.email.lower())
-
-    if not user or not verify_password(req.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
-
-    token = create_access_token(user.id, user.email, user.role.value)
-    logger.info("user_login", user_id=user.id)
-    return TokenResponse(
-        access_token=token, user_id=user.id,
-        email=user.email, role=user.role.value
+@router.post("/login")
+async def login_user(request: LoginRequest, db: AsyncSession = Depends(get_async_session)) -> Any:
+    user_res = await db.execute(select(User).where(User.email == request.email))
+    user = user_res.scalar_one_or_none()
+    
+    if not user or not verify_password(request.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Incorrect email or password")
+        
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is deactivated")
+        
+    token = create_access_token(data={"sub": str(user.id)})
+    
+    # Log session
+    session_log = UserSession(
+        user_id=user.id,
+        token=token,
+        ip_address="127.0.0.1" 
     )
+    db.add(session_log)
+    await db.commit()
 
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user_id": user.id,
+        "username": user.username,
+        "email": user.email
+    }
 
 @router.get("/me")
-async def me(session: AsyncSession = Depends(get_async_session),
-             current_user: User = Depends(__import__('app.middleware.auth_middleware',
-                                                      fromlist=['get_current_user']).get_current_user)):
-    return {"id": current_user.id, "email": current_user.email, "role": current_user.role.value}
+async def get_my_profile(current_user: User = Depends(get_current_user)) -> Any:
+    return {
+        "user_id": current_user.id,
+        "username": current_user.username,
+        "email": current_user.email,
+        "role": current_user.role,
+        "is_active": current_user.is_active,
+        "created_at": current_user.created_at
+    }

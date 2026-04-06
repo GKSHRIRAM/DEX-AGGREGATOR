@@ -1,186 +1,188 @@
 import math
-from dataclasses import dataclass, field
-from typing import List, Optional, Dict
-from app.engine.graph_builder import SwapGraph, Edge, build_graph
-from app.engine.dijkstra import dijkstra
-from app.engine.bellman_ford import bellman_ford
+import networkx as nx
+from typing import List, Dict, Any, Tuple
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.repositories.rate_snapshot_repo import rate_snapshot_repo
+from app.models.rate_snapshot import RateSnapshot
+from app.models.token_pair import TokenPair
+from app.models.exchange import Exchange
 
+class RouteCalculator:
+    def __init__(self):
+        pass
 
-@dataclass
-class HopDetail:
-    from_token: str
-    to_token: str
-    exchange_name: str
-    rate: float
-    gas_fee_usd: float
-    commission_pct: float
-    slippage_pct: float
-    output_amount: float
+    async def get_best_routes(self, db: AsyncSession, from_token: str, to_token: str, amount: float) -> Dict[str, Any]:
+        """
+        Uses active rate snapshots to build a directed graph and calculates
+        optimal paths using Dijkstra's and Bellman-Ford algorithms.
+        """
+        snapshots = await rate_snapshot_repo.get_latest_rates(db)
+        
+        # Load relationships (in a real app, we'd eager load these in the repo query)
+        # For simplicity in this demo structure, we assume we have enough data to build the graph:
+        from sqlalchemy.future import select
+        from sqlalchemy.orm import selectinload
+        
+        # Optimized query with eager loading
+        result = await db.execute(
+            select(RateSnapshot)
+            .options(selectinload(RateSnapshot.pair), selectinload(RateSnapshot.exchange))
+            .filter(RateSnapshot.is_stale == False)
+        )
+        full_snapshots = result.scalars().all()
 
+        G = nx.MultiDiGraph()
+        
+        for snap in full_snapshots:
+            base = snap.pair.base_token
+            quote = snap.pair.quote_token
+            exchange = snap.exchange.name
+            
+            # Rate metrics
+            rate = float(snap.rate)
+            gas = float(snap.gas_fee)
+            comm = float(snap.commission)
+            slip = float(snap.slippage)
+            
+            # Simple conversion model:
+            # We want to maximize the output. Graph algorithms typically minimize cost.
+            # So, weight = -log(effective_rate) or similar.
+            # effective_rate = rate * (1 - comm) * (1 - slip)
+            if rate <= 0:
+                continue
+                
+            effective_rate = rate * (1 - comm / 100) * (1 - slip / 100)
+            
+            if effective_rate <= 0:
+                continue
+                
+            # Log transform to use shortest path algorithms for maximum product paths
+            # Add small epsilon to avoid math domain errors
+            weight = -math.log(effective_rate + 1e-10)
+            
+            # Directed edge from base -> quote
+            G.add_edge(base, quote, 
+                       key=f"{exchange}_{snap.id}_forward",
+                       exchange=exchange,
+                       rate=effective_rate,
+                       raw_rate=rate,
+                       gas_fee=gas,
+                       weight=weight,
+                       snapshot_id=snap.id,
+                       direction='forward')
+                       
+            # Also add inverse route (quote -> base)
+            inv_rate = 1.0 / effective_rate
+            inv_weight = -math.log(inv_rate + 1e-10)
+            
+            G.add_edge(quote, base, 
+                       key=f"{exchange}_{snap.id}_inverse",
+                       exchange=exchange,
+                       rate=inv_rate,
+                       raw_rate=1.0/rate,
+                       gas_fee=gas,
+                       weight=inv_weight,
+                       snapshot_id=snap.id,
+                       direction='inverse')
 
-@dataclass
-class RouteResult:
-    algorithm: str                    # "dijkstra" | "bellman_ford"
-    hops: List[HopDetail]
-    input_token: str
-    output_token: str
-    input_amount: float
-    output_amount: float
-    total_gas_usd: float
-    total_commission_pct: float
-    total_slippage_pct: float
-    total_fee_usd: float
-    effective_rate: float             # output / input
-    rank: int = 0
-    savings_vs_worst_pct: float = 0.0
-    savings_vs_average_pct: float = 0.0
-    path_str: str = ""
-    has_arbitrage_cycle: bool = False
+        if from_token not in G or to_token not in G:
+            return {"routes": [], "error": "Tokens not found in liquidity graph"}
 
-    def to_dict(self) -> dict:
+        routes = []
+        
+        # 1. Dijkstra (Simple shortest path in log space)
+        try:
+            path = nx.shortest_path(G, source=from_token, target=to_token, weight='weight', method='dijkstra')
+            route_info = self._calculate_path_yield(G, path, amount)
+            route_info['algorithm'] = 'Dijkstra'
+            routes.append(route_info)
+        except (nx.NetworkXNoPath, ValueError, nx.NetworkXError):
+            pass
+
+        # 2. Bellman-Ford (can handle negative weights, good for arbitrage detection)
+        try:
+            path_bf = nx.shortest_path(G, source=from_token, target=to_token, weight='weight', method='bellman-ford')
+            if path_bf and path_bf != routes[0].get('path_tokens', []) if routes else True:
+                route_info = self._calculate_path_yield(G, path_bf, amount)
+                route_info['algorithm'] = 'Bellman-Ford'
+                routes.append(route_info)
+        except (nx.NetworkXNoPath, nx.NetworkXUnbounded): # Unbounded means arbitrage cycle exists
+            pass
+            
+        # 3. Exhaustive Multi-Hop (Guarantees route discovery avoiding negative cycles)
+        try:
+            simple_paths = list(nx.all_simple_paths(G, source=from_token, target=to_token, cutoff=3))
+            for p in simple_paths: 
+                if p not in [r.get('path_tokens', []) for r in routes]:
+                    r_info = self._calculate_path_yield(G, p, amount)
+                    r_info['algorithm'] = 'Multi-Hop Routing'
+                    routes.append(r_info)
+        except Exception:
+            pass
+
+        # Sort routes by final output amount (descending)
+        routes.sort(key=lambda x: x['output_amount'], reverse=True)
+        
+        # Remove duplicates based on exact edge path
+        unique_routes = []
+        seen_paths = set()
+        for r in routes:
+            path_sig = tuple([hop['exchange'] for hop in r['hops']])
+            if path_sig not in seen_paths:
+                seen_paths.add(path_sig)
+                unique_routes.append(r)
+
+        if not unique_routes:
+            return {"routes": [], "error": "No route found"}
+            
+        # Calculate Percentage Savings
+        best_output = unique_routes[0]['output_amount']
+        worst_output = unique_routes[-1]['output_amount']
+        avg_output = sum(r['output_amount'] for r in unique_routes) / len(unique_routes)
+        
+        for r in unique_routes:
+            r['savings_vs_worst_pct'] = ((r['output_amount'] - worst_output) / worst_output * 100) if worst_output > 0 else 0
+            r['savings_vs_avg_pct'] = ((r['output_amount'] - avg_output) / avg_output * 100) if avg_output > 0 else 0
+
         return {
-            "algorithm": self.algorithm,
-            "path": self.path_str,
-            "rank": self.rank,
-            "input_token": self.input_token,
-            "output_token": self.output_token,
-            "input_amount": self.input_amount,
-            "output_amount": round(self.output_amount, 8),
-            "effective_rate": round(self.effective_rate, 8),
-            "total_gas_usd": round(self.total_gas_usd, 4),
-            "total_commission_pct": round(self.total_commission_pct * 100, 4),
-            "total_slippage_pct": round(self.total_slippage_pct * 100, 4),
-            "total_fee_usd": round(self.total_fee_usd, 4),
-            "savings_vs_worst_pct": round(self.savings_vs_worst_pct, 2),
-            "savings_vs_average_pct": round(self.savings_vs_average_pct, 2),
-            "has_arbitrage_cycle": self.has_arbitrage_cycle,
-            "hops": [
-                {
-                    "from": h.from_token,
-                    "to": h.to_token,
-                    "exchange": h.exchange_name,
-                    "rate": round(h.rate, 8),
-                    "gas_fee_usd": round(h.gas_fee_usd, 4),
-                    "commission_pct": round(h.commission_pct * 100, 4),
-                    "slippage_pct": round(h.slippage_pct * 100, 4),
-                    "output_amount": round(h.output_amount, 8),
-                }
-                for h in self.hops
-            ],
+            "query": {"from": from_token, "to": to_token, "amount": amount},
+            "routes": unique_routes
         }
 
+    def _calculate_path_yield(self, G: nx.MultiDiGraph, path: List[str], initial_amount: float) -> dict:
+        current_amount = initial_amount
+        total_gas = 0.0
+        hops = []
+        
+        for i in range(len(path) - 1):
+            u = path[i]
+            v = path[i+1]
+            
+            # Get the best edge between u and v
+            edge_data = min(G[u][v].values(), key=lambda d: d['weight'])
+            
+            current_amount = current_amount * edge_data['rate']
+            total_gas += edge_data['gas_fee']
+            
+            hops.append({
+                "from_token": u,
+                "to_token": v,
+                "exchange": edge_data['exchange'],
+                "effective_rate": edge_data['rate'],
+                "raw_rate": edge_data['raw_rate'],
+                "gas_fee": edge_data['gas_fee'],
+                "direction": edge_data['direction']
+            })
+            
+        # Net output deducts absolute gas cost (assuming gas is in quote currency for simplicity in this model)
+        net_output = current_amount - total_gas
+        
+        return {
+            "path_tokens": path,
+            "hops": hops,
+            "gross_output": current_amount,
+            "total_gas_fee": total_gas,
+            "output_amount": net_output
+        }
 
-def _compute_route(
-    edges: List[Edge],
-    input_amount: float,
-    algorithm: str,
-    has_cycle: bool = False,
-) -> Optional[RouteResult]:
-    if not edges:
-        return None
-
-    amount = input_amount
-    hops = []
-    total_gas = 0.0
-    total_comm = 0.0
-    total_slip = 0.0
-
-    for edge in edges:
-        out_amount = amount * edge.rate * (1 - edge.commission - edge.slippage)
-        hops.append(HopDetail(
-            from_token=edge.from_token,
-            to_token=edge.to_token,
-            exchange_name=edge.exchange_name,
-            rate=edge.rate,
-            gas_fee_usd=edge.gas_fee,
-            commission_pct=edge.commission,
-            slippage_pct=edge.slippage,
-            output_amount=out_amount,
-        ))
-        total_gas += edge.gas_fee
-        total_comm += edge.commission
-        total_slip += edge.slippage
-        amount = out_amount
-
-    path_str = " → ".join([edges[0].from_token] + [e.to_token for e in edges])
-    effective_rate = amount / input_amount if input_amount > 0 else 0
-
-    return RouteResult(
-        algorithm=algorithm,
-        hops=hops,
-        input_token=edges[0].from_token,
-        output_token=edges[-1].to_token,
-        input_amount=input_amount,
-        output_amount=amount,
-        total_gas_usd=total_gas,
-        total_commission_pct=total_comm,
-        total_slippage_pct=total_slip,
-        total_fee_usd=total_gas + (input_amount * total_comm),
-        effective_rate=effective_rate,
-        path_str=path_str,
-        has_arbitrage_cycle=has_cycle,
-    )
-
-
-def calculate_routes(
-    graph: SwapGraph,
-    source: str,
-    target: str,
-    input_amount: float,
-    max_hops: int = 3,
-) -> List[RouteResult]:
-    """
-    Run both Dijkstra and Bellman-Ford, collect all unique routes,
-    rank them by output amount, and compute savings metrics.
-    """
-    routes: List[RouteResult] = []
-
-    # --- Dijkstra: best single-source shortest path ---
-    dijk = dijkstra(graph, source, target, max_hops)
-    if dijk:
-        edges, _ = dijk
-        r = _compute_route(edges, input_amount, "dijkstra")
-        if r:
-            routes.append(r)
-
-    # --- Bellman-Ford: finds multi-hop paths with negative weights ---
-    bf = bellman_ford(graph, source, target, max_hops)
-    if bf:
-        edges, _, has_cycle = bf
-        r = _compute_route(edges, input_amount, "bellman_ford", has_cycle)
-        if r:
-            routes.append(r)
-
-    # --- Per-exchange direct routes (single hop only) ---
-    for edge in graph.adjacency.get(source, []):
-        if edge.to_token == target:
-            r = _compute_route([edge], input_amount, f"direct_{edge.exchange_name}")
-            if r:
-                routes.append(r)
-
-    # Deduplicate by path_str, keep best output per path
-    seen: Dict[str, RouteResult] = {}
-    for r in routes:
-        key = r.path_str
-        if key not in seen or r.output_amount > seen[key].output_amount:
-            seen[key] = r
-
-    unique_routes = sorted(seen.values(), key=lambda r: r.output_amount, reverse=True)
-
-    if not unique_routes:
-        return []
-
-    best = unique_routes[0].output_amount
-    worst = unique_routes[-1].output_amount
-    avg = sum(r.output_amount for r in unique_routes) / len(unique_routes)
-
-    for i, r in enumerate(unique_routes):
-        r.rank = i + 1
-        r.savings_vs_worst_pct = (
-            ((r.output_amount - worst) / worst * 100) if worst > 0 else 0
-        )
-        r.savings_vs_average_pct = (
-            ((r.output_amount - avg) / avg * 100) if avg > 0 else 0
-        )
-
-    return unique_routes
+route_calculator = RouteCalculator()
