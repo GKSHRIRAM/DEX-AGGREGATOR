@@ -27,4 +27,20 @@ class RateSnapshotRepository(BaseRepository[RateSnapshot]):
         await db.flush()
         return result.rowcount
 
+    async def get_historical_rates(self, db: AsyncSession, base: str, quote: str, hours: int = 24) -> List[RateSnapshot]:
+        from app.models.schema import Market_Pair
+        threshold_time = datetime.now(timezone.utc) - timedelta(hours=hours)
+        
+        # Subquery to find pair_id
+        pair_sub = select(Market_Pair.id).where(
+            (Market_Pair.base_token == base) & (Market_Pair.quote_token == quote)
+        ).scalar_subquery()
+        
+        result = await db.execute(
+            select(RateSnapshot)
+            .filter(RateSnapshot.pair_id == pair_sub, RateSnapshot.captured_at >= threshold_time)
+            .order_by(RateSnapshot.captured_at.asc())
+        )
+        return list(result.scalars().all())
+
 rate_snapshot_repo = RateSnapshotRepository()

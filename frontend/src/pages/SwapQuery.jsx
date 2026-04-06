@@ -1,16 +1,32 @@
 import { useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { ArrowDown, Flame, Zap, ShieldCheck, Route, Info } from 'lucide-react';
+import { ArrowDown, Flame, Zap, ShieldCheck, Route, Info, Table2, Network, BarChart3, ChevronDown, ChevronUp } from 'lucide-react';
 import api from '../lib/api';
+import StalenessBadge from '../components/common/StalenessBadge';
+import LiquidityGraph from '../components/graph/LiquidityGraph';
 
 export default function SwapQuery() {
   const [baseToken, setBaseToken] = useState('ETH');
   const [quoteToken, setQuoteToken] = useState('USDT');
   const [amount, setAmount] = useState('1');
   const [result, setResult] = useState(null);
+  const [showGraph, setShowGraph] = useState(false);
+  const [showCompare, setShowCompare] = useState(true);
 
   // Supported tokens (mocked for selector based on seed)
   const tokens = ['ETH', 'WBTC', 'USDT', 'USDC', 'DOGE', 'LINK', 'UNI'];
+
+  const { data: comparisonData, isLoading: loadingCompare } = useQuery({
+    queryKey: ['all-market-rates'],
+    queryFn: () => api.get('/rates/all').then(r => r.data),
+    refetchInterval: 15000,
+  });
+
+  // Filter for the comparison matrix (REQ-4.3) locally
+  const filteredRates = comparisonData?.rates?.filter(r => {
+    const [b, q] = r.pair.split('/');
+    return b === baseToken && q === quoteToken;
+  }) || [];
 
   const quoteMutation = useMutation({
     mutationFn: (data) => api.post('/swap/quote', data).then(r => r.data),
@@ -139,13 +155,12 @@ export default function SwapQuery() {
                       Net Output via {r.algorithm} • Total Gas: ${r.total_gas_fee.toFixed(2)}
                     </div>
                   </div>
-                  
-                  {i === 0 ? (
-                    <div className="text-right">
+                                    {i === 0 ? (
+                    <div className="text-right flex flex-col items-end gap-2">
                        <div className="text-success text-sm font-bold bg-success/10 px-3 py-1 rounded-lg border border-success/20">
                           +{r.savings_vs_worst_pct.toFixed(2)}% vs Worst
                        </div>
-                       <div className="text-textMuted text-xs mt-1">
+                       <div className="text-textMuted text-xs">
                           +{r.savings_vs_avg_pct.toFixed(2)}% vs Market Avg
                        </div>
                     </div>
@@ -165,14 +180,19 @@ export default function SwapQuery() {
                          )}
                          
                          {/* Hop Edge */}
-                         <div className="flex flex-col items-center px-2">
-                           <span className="text-[10px] text-textMuted mb-1 font-mono uppercase bg-surface px-2 py-0.5 rounded-full border border-primary/20">
+                         <div className="flex flex-col items-center px-4 relative mt-4">
+                           {/* Staleness Badge */}
+                           <div className="absolute -top-6 left-1/2 -translate-x-1/2 scale-90 whitespace-nowrap z-10">
+                              <StalenessBadge timestamp={new Date().toISOString()} compact={true} />
+                           </div>
+
+                           <span className="text-[10px] text-textMuted mb-2 font-mono uppercase bg-surface px-2 py-0.5 rounded-full border border-primary/20">
                              {hop.exchange}
                            </span>
-                           <div className="w-16 h-0.5 bg-primary/40 relative">
+                           <div className="w-20 h-0.5 bg-primary/40 relative">
                              <div className="absolute top-1/2 right-0 transform -translate-y-1/2 w-2 h-2 border-r-2 border-t-2 border-primary/80 rotate-45"></div>
                            </div>
-                           <span className="text-[10px] text-textMuted mt-1">Fee: ${hop.gas_fee.toFixed(2)}</span>
+                           <span className="text-[10px] text-textMuted mt-1">Gas: ${hop.gas_fee.toFixed(2)}</span>
                          </div>
                          
                          {/* To Token */}
@@ -186,6 +206,70 @@ export default function SwapQuery() {
 
               </div>
             ))}
+
+            {/* REQ-4.3 — Rate Comparison View */}
+            <div className="glass-card mt-8 overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-500">
+               <button 
+                 onClick={() => setShowCompare(!showCompare)}
+                 className="w-full flex items-center justify-between p-4 bg-surface/30 hover:bg-surface/50 transition-colors border-b border-white/5"
+               >
+                 <div className="flex items-center gap-2 text-sm font-bold uppercase tracking-widest text-textMuted">
+                    <Table2 size={16} className="text-secondary" /> REQ-4.3: Direct Rate Comparison Matrix
+                 </div>
+                 {showCompare ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+               </button>
+
+               {showCompare && (
+                 <div className="p-0 overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-background text-textMuted border-b border-white/5 uppercase">
+                        <tr>
+                          <th className="px-6 py-3 font-medium">Provider</th>
+                          <th className="px-6 py-3 font-medium">Exchange Rate</th>
+                          <th className="px-6 py-3 font-medium text-right">Gas (Direct)</th>
+                          <th className="px-6 py-3 font-medium text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {filteredRates.length > 0 ? (
+                          filteredRates.map((cr, idx) => (
+                            <tr key={idx} className="hover:bg-white/[0.02]">
+                              <td className="px-6 py-4 font-bold text-white">{cr.exchange}</td>
+                              <td className="px-6 py-4 font-mono">{cr.rate.toFixed(4)} {quoteToken}</td>
+                              <td className="px-6 py-4 text-right text-textMuted font-mono">${cr.gas_fee.toFixed(2)}</td>
+                              <td className="px-6 py-4 flex justify-end">
+                                 <StalenessBadge timestamp={cr.captured_at} compact={true} />
+                              </td>
+                            </tr>
+                          ))
+                        ) : (
+                          <tr><td colSpan="4" className="px-6 py-8 text-center text-textMuted italic">
+                            No direct liquidity pools found for {baseToken}/{quoteToken}. 
+                            Showing optimal {result?.routes?.[0]?.hops?.length || 0}-hop route above.
+                          </td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                 </div>
+               )}
+            </div>
+
+            {/* Live Edge Graph Toggle Area */}
+            <div className="mt-8 flex flex-col gap-4">
+               <button 
+                 onClick={() => setShowGraph(!showGraph)}
+                 className="btn-secondary w-full flex items-center justify-center gap-2 py-3"
+               >
+                 <Network size={18} /> {showGraph ? 'Hide Topological Visualization' : 'View Live Edge Graph Visualization'}
+               </button>
+               
+               {showGraph && (
+                  <LiquidityGraph 
+                    rates={comparisonData?.rates || []} 
+                    highlightedPath={result?.routes?.[0]?.path_tokens || []} 
+                  />
+               )}
+            </div>
           </div>
         ) : (
           <div className="glass-card h-full flex flex-col items-center justify-center text-center p-12 min-h-[400px]">
